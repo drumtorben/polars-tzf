@@ -21,14 +21,34 @@ fn finder() -> &'static DefaultFinder {
     &FINDER
 }
 
-/// Resolve one point. `None` means "no zone matched" and becomes a null.
+/// Dictionary position of the zone containing one point: the zone's index in
+/// `timezonenames()` plus one, or `NO_ZONE` when no zone matched.
 ///
 /// NOTE: tzf-rs expects (lng, lat) — not (lat, lng)!
-fn lookup(lng: f64, lat: f64) -> Option<&'static str> {
-    match finder().get_tz_name(lng, lat) {
-        "" => None,
-        tz => Some(tz),
-    }
+fn lookup(lng: f64, lat: f64) -> IdxSize {
+    finder()
+        .get_tz_index(lng, lat)
+        .map_or(NO_ZONE, |i| i as IdxSize + 1)
+}
+
+/// Every zone name, by dictionary position. Slot `NO_ZONE` is null, so rows
+/// that gather it come out null.
+static DICTIONARY: LazyLock<StringChunked> = LazyLock::new(|| {
+    std::iter::once(None)
+        .chain(finder().timezonenames().into_iter().map(Some))
+        .collect()
+});
+
+/// Build the output column by gathering from `DICTIONARY`.
+///
+/// There are only ~450 distinct zones, so instead of appending one name per
+/// row we hand Polars the dictionary plus an index per row and let it gather:
+/// gathering copies 16-byte string views and shares the underlying bytes,
+/// whereas appending copies every name longer than 12 bytes in full, once per
+/// row.
+fn gather(positions: Vec<IdxSize>) -> PolarsResult<Series> {
+    let positions = IdxCa::from_vec(PlSmallStr::EMPTY, positions);
+    Ok(DICTIONARY.take(&positions)?.into_series())
 }
 
 /// Upper bound on memoised cells per worker thread. At 2^19 entries the map
@@ -39,15 +59,10 @@ const CACHE_CAPACITY: usize = 1 << 19;
 /// valid gather index and the index array never needs a validity mask.
 const NO_ZONE: IdxSize = 0;
 
-/// Per-thread memo of H3 index -> timezone, holding *positions* into a small
-/// dictionary of zone names rather than the names themselves.
-///
-/// Storing positions is what makes the output cheap to build. There are only
-/// ~450 distinct zones, so instead of appending one name per row we hand Polars
-/// the dictionary plus an index per row and let it gather: gathering copies
-/// 16-byte string views and shares the underlying bytes, whereas appending
-/// copies every name in full, once per row. Once the cache is warm that is the
-/// difference between most of the runtime and almost none of it.
+/// Per-thread memo of H3 index -> timezone, holding *positions* into
+/// `DICTIONARY` rather than the names themselves, so the output is one gather
+/// (see `gather`). Once the cache is warm that is the difference between most
+/// of the runtime and almost none of it.
 ///
 /// On overflow the map stops accepting new cells but keeps what it has. That
 /// asymmetry is deliberate and was measured. Clearing it wholesale instead
@@ -66,19 +81,9 @@ const NO_ZONE: IdxSize = 0;
 #[derive(Default)]
 struct TzCache {
     cells: FxHashMap<u64, IdxSize>,
-    /// Zone names by position; slot `NO_ZONE` is a placeholder, never emitted.
-    names: Vec<&'static str>,
-    positions: FxHashMap<&'static str, IdxSize>,
 }
 
 impl TzCache {
-    fn new() -> Self {
-        Self {
-            names: vec![""],
-            ..Default::default()
-        }
-    }
-
     /// Dictionary position of the zone containing this cell's centre, or
     /// `NO_ZONE` when the index is invalid or no zone matches. Invalid indices
     /// are memoised too — rejecting them is not free.
@@ -92,53 +97,29 @@ impl TzCache {
             return hit;
         }
 
-        let resolved = CellIndex::try_from(index).ok().and_then(|cell| {
+        let position = CellIndex::try_from(index).map_or(NO_ZONE, |cell| {
             let centre = LatLng::from(cell);
             lookup(centre.lng(), centre.lat())
         });
-
-        let position = match resolved {
-            None => NO_ZONE,
-            Some(name) => match self.positions.get(name) {
-                Some(&known) => known,
-                None => {
-                    self.names.push(name);
-                    let position = (self.names.len() - 1) as IdxSize;
-                    self.positions.insert(name, position);
-                    position
-                }
-            },
-        };
 
         if self.cells.len() < CACHE_CAPACITY {
             self.cells.insert(index, position);
         }
         position
     }
-
-    /// The dictionary as a column, with the reserved slot as null.
-    fn dictionary(&self) -> StringChunked {
-        self.names
-            .iter()
-            .enumerate()
-            .map(|(position, name)| (position != NO_ZONE as usize).then_some(*name))
-            .collect()
-    }
 }
 
 thread_local! {
-    static TZ_CACHE: RefCell<TzCache> = RefCell::new(TzCache::new());
+    static TZ_CACHE: RefCell<TzCache> = RefCell::new(TzCache::default());
 }
 
-/// Map cells to dictionary positions, and hand back the dictionary to gather
-/// from. Both come from the same borrow so they cannot drift apart.
-fn resolve(cells: impl Iterator<Item = Option<u64>>) -> (Vec<IdxSize>, StringChunked) {
+/// Map cells to dictionary positions.
+fn resolve(cells: impl Iterator<Item = Option<u64>>) -> Vec<IdxSize> {
     TZ_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let positions = cells
+        cells
             .map(|cell| cell.map_or(NO_ZONE, |index| cache.position_of(index)))
-            .collect();
-        (positions, cache.dictionary())
+            .collect()
     })
 }
 
@@ -151,16 +132,16 @@ fn tz_name(inputs: &[Series]) -> PolarsResult<Series> {
         ShapeMismatch: "lat and lng must have the same length"
     );
 
-    let out: StringChunked = lat
+    let positions = lat
         .iter()
         .zip(lng.iter())
         .map(|(lat, lng)| match (lat, lng) {
             (Some(lat), Some(lng)) => lookup(lng, lat),
-            _ => None,
+            _ => NO_ZONE,
         })
         .collect();
 
-    Ok(out.into_series())
+    gather(positions)
 }
 
 /// Resolve the timezone at the *centre* of each H3 cell.
@@ -173,7 +154,7 @@ fn tz_name(inputs: &[Series]) -> PolarsResult<Series> {
 fn tz_name_from_h3(inputs: &[Series]) -> PolarsResult<Series> {
     let s = &inputs[0];
 
-    let (positions, dictionary) = match s.dtype() {
+    let positions = match s.dtype() {
         // `from_str_radix` accepts either case; anything unparseable, and any
         // parsed value that is not a valid index, falls through to null.
         DataType::String => {
@@ -199,8 +180,7 @@ fn tz_name_from_h3(inputs: &[Series]) -> PolarsResult<Series> {
         ),
     };
 
-    let positions = IdxCa::from_vec(PlSmallStr::EMPTY, positions);
-    Ok(dictionary.take(&positions)?.into_series())
+    gather(positions)
 }
 
 #[pymodule]

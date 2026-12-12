@@ -46,6 +46,56 @@ def test_tz_name_resolves_known_cities():
     assert got == [tz for _, _, _, tz in CITIES]
 
 
+def _world_grid() -> pl.DataFrame:
+    lats = [lat + 0.25 for lat in range(-80, 81, 4) for _ in range(-180, 180, 6)]
+    lons = [lon + 0.5 for _ in range(-80, 81, 4) for lon in range(-180, 180, 6)]
+    return pl.DataFrame({"lat": lats, "lon": lons})
+
+
+def test_tz_name_null_input_yields_null():
+    df = pl.DataFrame(
+        {"lat": [52.52, None, 52.52, None], "lon": [13.405, 13.405, None, None]},
+        schema={"lat": pl.Float64, "lon": pl.Float64},
+    )
+    got = df.select(tz=tzf.tz_name("lat", "lon"))["tz"].to_list()
+    assert got == ["Europe/Berlin", None, None, None]
+
+
+def test_tz_name_out_of_range_yields_null():
+    df = pl.DataFrame({"lat": [95.0, 0.0, float("nan")], "lon": [0.0, 400.0, 0.0]})
+    got = df.select(tz=tzf.tz_name("lat", "lon"))["tz"].to_list()
+    assert got == [None, None, None]
+
+
+def test_tz_name_output_dtype_is_string():
+    out = _world_grid().select(tz=tzf.tz_name("lat", "lon"))
+    assert out.schema["tz"] == pl.String
+
+
+def test_tz_name_rows_match_single_row_lookups():
+    # Every row of a batch resolves to what that row resolves to on its own,
+    # across many distinct zones (oceans included).
+    df = _world_grid()
+    got = df.select(tz=tzf.tz_name("lat", "lon"))["tz"].to_list()
+    assert len(set(got)) > 100
+    assert None not in got
+    step = 37
+    for i in range(0, df.height, step):
+        one = df.slice(i, 1).select(tz=tzf.tz_name("lat", "lon"))["tz"].item()
+        assert one == got[i]
+
+
+def test_tz_name_handles_multiple_chunks_and_lazy():
+    df = _world_grid()
+    want = df.select(tz=tzf.tz_name("lat", "lon"))["tz"]
+    half = df.height // 2
+    chunked = pl.concat([df.slice(0, half), df.slice(half)], rechunk=False)
+    assert chunked.n_chunks() == 2
+    assert chunked.select(tz=tzf.tz_name("lat", "lon"))["tz"].equals(want)
+    lazy = df.lazy().select(tz=tzf.tz_name("lat", "lon")).collect()["tz"]
+    assert lazy.equals(want)
+
+
 # --- tz_name_from_h3: happy paths -------------------------------------------
 
 
